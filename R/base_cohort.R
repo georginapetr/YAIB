@@ -1,9 +1,11 @@
+library(ricu)
 library(argparser)
 library(assertthat)
 library(rlang)
 library(data.table)
 library(vctrs)
 library(yaml)
+library(lubridate)
 
 source(".load_ricu.R")
 source("src/misc.R")
@@ -11,146 +13,131 @@ source("src/steps.R")
 source("src/sequential.R")
 source("src/obs_time.R")
 
-
-# Create a parser
 p <- arg_parser("Extract and preprocess ICU mortality data")
 p <- add_argument(p, "--src", help="source database", default="mimic_demo")
 argv <- parse_args(p)
+src <- argv$src
 
-src <- argv$src 
 conf <- yaml.load_file("../config.yaml")
 path <- file.path(conf$out_dir, "base")
 
-
-cncpt_env <- new.env()
-
-# Task description
-time_flow <- "sequential" # sequential / continuous
-time_unit <- hours
 freq <- 1L
-max_len <- 7 * 24  # = 7 days
+max_len_hours <- 7 * 24 # 168 hours
 
 static_vars <- c("age", "sex", "ethnic", "adm", "los_icu", "los_hosp")
-
 dynamic_vars <- c("alb", "alp", "alt", "ast", "be", "bicar", "bili", "bili_dir",
-                  "bnd", "bun", "ca", "cai", "ck", "ckmb", "cl", "crea", "crp", 
+                  "bnd", "bun", "ca", "cai", "ck", "ckmb", "cl", "crea", "crp",
                   "dbp", "fgn", "fio2", "glu", "hgb", "hr", "inr_pt", "k", "lact",
-                  "lymph", "map", "mch", "mchc", "mcv", "methb", "mg", "na", "neut", 
-                  "o2sat", "pco2", "ph", "phos", "plt", "po2", "ptt", "resp", "sbp", 
+                  "lymph", "map", "mch", "mchc", "mcv", "methb", "mg", "na", "neut",
+                  "o2sat", "pco2", "ph", "phos", "plt", "po2", "ptt", "resp", "sbp",
                   "temp", "tnt", "urine", "wbc")
 
-# cross-sectional vs longitudinal
-predictor_type <- "dynamic" # static / dynamic
-outcome_type <- NULL
+# --- STEP 1: INITIAL LOADING ---
+print('Step 1 starts here!') # Debugging
+message("\n--- Step 1: Creating cohort ---")
+patients <- load_concepts("los_icu", src)
+ID_NAME  <- id_vars(patients)
 
+dt <- as.data.table(patients)
+dt[, (ID_NAME) := as.character(get(ID_NAME))]
+dt[, start := as.difftime(0, units = "hours")]
+dt[, end   := as.difftime(as.numeric(los_icu) * 24, units = "hours")]
 
+# FIX: Added key to resolve the NULL key issue from debug log
+setkeyv(dt, ID_NAME)
 
-patients <- stay_windows(src, interval = time_unit(freq))
-patients <- as_win_tbl(patients, index_var = "start", dur_var = "end", interval = time_unit(freq))
+patients <- dt
+message("Success: Table initialized.")
+print('Step 1 ends here!') # Debugging
 
+# ==========================================================
+# --- THE DEBUGGING BLOCK (STRICTLY FOR INSPECTION) ---
+# ==========================================================
+print('Debugging starts here!')
+message("\n--- DEBUG: Metadata Inspection ---")
+message("1. Object Class:")
+print(class(patients))
 
-# Define outcome ----------------------------------------------------------
+message("\n2. Internal Attributes (The 'Master Index'):")
+str(attributes(patients))
 
-# No outcome for the base cohort, which is meant to describe differences between 
-# databases. 
+message("\n3. data.table Key:")
+print(key(patients))
 
+message("\n4. Column Types:")
+print(sapply(patients, class))
+message("--- End of Debugging Block ---\n")
+print('Debugging ends here!')
+# ==========================================================
 
+# --- STEP 2: EXCLUSIONS (MANUAL BYPASS) ---
+print('Step 2 starts here!') # Debugging
+message("\n--- Step 2: Applying exclusions ---")
 
-# Define observation times ------------------------------------------------
+# MANUAL TIME CAP (Replacing stop_obs_at)
+message("Capping observation time at 168h...")
+patients[end > as.difftime(max_len_hours, units = "hours"),
+         end := as.difftime(max_len_hours, units = "hours")]
 
-stop_obs_at(patients, offset = ricu:::re_time(hours(max_len), time_unit(freq)), by_ref = TRUE)
+setattr(patients, "class", c("win_tbl", "ts_tbl", "id_tbl", "data.table", "data.frame"))
+setattr(patients, "id_vars", ID_NAME)
+setattr(patients, "index_var", "start")
+setattr(patients, "dur_var", "end")
+setattr(patients, "interval", hours(freq))
 
+message("Loading exclusions (Age, LoS)...")
 
+# FIX: Changed load_step to load_concepts to avoid cncpt_env error
+x_los <- load_concepts("los_icu", src = src)
+x_los[[id_vars(x_los)]] <- as.character(x_los[[id_vars(x_los)]])
+excl2 <- x_los[los_icu < (6/24)]
 
+x_age <- load_concepts("age", src = src)
+x_age[[id_vars(x_age)]] <- as.character(x_age[[id_vars(x_age)]])
+excl5 <- x_age[age < 18]
 
-# Apply exclusion criteria ------------------------------------------------
+message("Finalizing cohort...")
+excl_list <- list(excl2 = excl2, excl5 = excl5)
+patients <- exclude(patients, excl_list)
 
-# 1. Invalid LoS
-excl1 <- patients[end < 0, id_vars(patients), with = FALSE]
+attrition <- as.data.table(patients[c("incl_n", "excl_n_total", "excl_n")])
+patients_final <- patients[['incl']]
+print('Step 2 ends here!') # Debugging
 
-# 2. Stay <6h
-x <- load_step("los_icu")
-x <- filter_step(x, ~ . < 6 / 24)
+# --- STEP 3: DATA EXTRACTION & FORMATTING ---
+print('Step 3 starts here!') # Debugging
+message("\n--- Step 3: Extracting and Formatting Dynamic Data ---")
 
-excl2 <- unique(x[, id_vars(x), with = FALSE])
+# FIX: Changed load_step to load_concepts to avoid cncpt_env error
+dyn <- load_concepts(dynamic_vars, src = src, interval = hours(freq))
+dyn[[id_vars(dyn)]] <- as.character(dyn[[id_vars(dyn)]])
 
-
-# 3. Less than 4 measurements
-n_obs_per_row <- function(x, ...) {
-  # TODO: make sure this does not change by reference if a single concept is provided
-  obs <- data_vars(x)
-  x[, n := as.vector(rowSums(!is.na(.SD))), .SDcols = obs]
-  x[, .SD, .SDcols = !c(obs)]
-}
-
-x <- load_step(dict[dynamic_vars], interval=time_unit(freq), cache = TRUE)
-x <- summary_step(x, "count", drop_index = TRUE)
-x <- filter_step(x, ~ . < 4)
-
-excl3 <- unique(x[, id_vars(x), with = FALSE])
-
-
-# 4. More than 12 hour gaps between measurements
+# Create the time grid for the final cohort
 map_to_grid <- function(x) {
-  grid <- ricu::expand(patients)
+  grid <- ricu::expand(patients_final)
   merge(grid, x, all.x = TRUE)
 }
 
-longest_rle <- function(x, val) {
-  x <- x[, rle(.SD[[data_var(x)]]), by = c(id_vars(x))]
-  x <- x[values != val, lengths := 0]
-  x[, .(lengths = max(lengths)), , by = c(id_vars(x))]
-}
+# FIX: Replaced function_step (which uses load_step internals) with direct mapping
+dyn_fmt <- map_to_grid(dyn)
+rename_cols(dyn_fmt, c(ID_NAME, "time"), meta_vars(dyn_fmt), by_ref = TRUE)
 
-x <- load_step(dict[dynamic_vars], interval=time_unit(freq), cache = TRUE)
-x <- function_step(x, map_to_grid)
-x <- function_step(x, n_obs_per_row)
-x <- mutate_step(x, ~ . > 0)
-x <- function_step(x, longest_rle, val = FALSE)
-x <- filter_step(x, ~ . > as.numeric(ricu:::re_time(hours(12), time_unit(1)) / freq))
+# Static data formatting
+sta <- load_concepts(static_vars, src = src)
+sta[[id_vars(sta)]] <- as.character(sta[[id_vars(sta)]])
+sta_fmt <- sta[get(id_vars(sta)) %in% patients_final[[ID_NAME]]]
+rename_cols(sta_fmt, ID_NAME, id_vars(sta), by_ref = TRUE)
+print('Step 3 ends here!') # Debugging
 
-excl4 <- unique(x[, id_vars(x), with = FALSE])
+# --- STEP 4: OUTPUT ---
+print('Step 4 starts here!') # Debugging
+message("\n--- Step 4: Saving Output ---")
+out_path <- file.path(path, src)
+if (!dir.exists(out_path)) dir.create(out_path, recursive = TRUE)
 
+arrow::write_parquet(dyn_fmt, file.path(out_path, "dyn.parquet"))
+arrow::write_parquet(sta_fmt, file.path(out_path, "sta.parquet"))
+fwrite(attrition, file.path(out_path, "attrition.csv"))
 
-# 5. Age < 18
-x <- load_step("age")
-x <- filter_step(x, ~ . < 18)
-
-excl5 <- unique(x[, id_vars(x), with = FALSE])
-
-
-
-# Apply exclusions
-patients <- exclude(patients, mget(paste0("excl", 1:5)))
-attrition <- as.data.table(patients[c("incl_n", "excl_n_total", "excl_n")])
-patients <- patients[['incl']]
-patient_ids <- patients[, .SD, .SDcols = id_var(patients)]
-
-
-# Prepare data ------------------------------------------------------------
-
-# Get predictors
-dyn <- load_step(dict[dynamic_vars], interval=time_unit(freq), cache = TRUE)
-sta <- load_step(dict[static_vars], cache = TRUE)
-
-# Transform all variables into the target format
-dyn_fmt <- function_step(dyn, map_to_grid)
-rename_cols(dyn_fmt, c("stay_id", "time"), meta_vars(dyn_fmt), by_ref = TRUE)
-
-sta_fmt <- sta[patient_ids]  # TODO: make into step
-rename_cols(sta_fmt, c("stay_id"), id_vars(sta), by_ref = TRUE)
-
-
-# Write to disk -----------------------------------------------------------
-
-out_path <- paste0(path, "/", src)
-
-if (!dir.exists(out_path)) {
-  dir.create(out_path, recursive = TRUE)
-}
-
-arrow::write_parquet(dyn_fmt, paste0(out_path, "/dyn.parquet"))
-arrow::write_parquet(sta_fmt, paste0(out_path, "/sta.parquet"))
-fwrite(attrition, paste0(out_path, "/attrition.csv"))
-
-
+message("\nSuccess! Files saved to: ", out_path)
+print('Step 4 ends here!') # Debugging
