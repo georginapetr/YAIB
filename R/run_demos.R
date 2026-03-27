@@ -2,20 +2,25 @@
 source(".load_ricu.R")
 library(yaml)
 
-# Ensure ricu datasets are available
-# Since the user asked to run demos, we assume mimic_demo and eicu_demo are the targets.
-# ricu's demos are usually downloaded on demand if not present, but let's check.
-
-# We will run base_cohort.R and then sepsis.R for mimic_demo as a starting point,
-# as the user was editing sepsis.R and asking to run demos.
-
-run_task <- function(script, src) {
-  cmd <- sprintf("Rscript %s --src %s", script, src)
-  print(paste("Running:", cmd))
-  system(cmd)
+# Ensure data directory exists
+if (!dir.exists("../ricu_data")) {
+  dir.create("../ricu_data")
 }
 
-# Run base cohort first
+# Helper function to run a task
+run_task <- function(script, src) {
+  cmd <- sprintf("Rscript %s --src %s", script, src)
+  message(paste("\n--------------------------------------------------------"))
+  message(paste("Running:", cmd))
+  message(paste("--------------------------------------------------------\n"))
+
+  exit_code <- system(cmd)
+  if (exit_code != 0) {
+    stop(paste("Command failed with exit code", exit_code))
+  }
+}
+
+# Run base cohort first (required)
 run_task("base_cohort.R", "mimic_demo")
 run_task("base_cohort.R", "eicu_demo")
 
@@ -38,3 +43,5 @@ run_task("kidney_function.R", "eicu_demo")
 # Run LoS task
 run_task("los.R", "mimic_demo")
 run_task("los.R", "eicu_demo")
+
+message("\nAll demos completed successfully.")

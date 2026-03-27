@@ -8,25 +8,34 @@ set -e
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 cd "$SCRIPT_DIR"
 
-echo "--- STEP 1: CLEANING OLD ENVIRONMENT ---"
-# Remove the old lockfile and library to ensure a completely fresh start
-rm -f renv.lock
-rm -rf renv
+# We only clean if the lockfile is from the OLD incompatible version (has 4.2.2)
+if grep -q "4.2.2" renv.lock 2>/dev/null; then
+  echo "--- STEP 1: CLEANING OLD ENVIRONMENT ---"
+  rm -f renv.lock
+  rm -rf renv
+fi
 
-echo "--- STEP 2: BUILDING NEW, COMPATIBLE ENVIRONMENT ---"
+echo "--- STEP 2: BUILDING/UPDATING ENVIRONMENT ---"
 
-# Set environment variables for any source compilations that might be needed
 export PKG_CONFIG_PATH="/usr/local/opt/openssl@3/lib/pkgconfig:/usr/local/opt/libgit2/lib/pkgconfig:$PKG_CONFIG_PATH"
 export LDFLAGS="-L/usr/local/opt/openssl@3/lib -L/usr/local/opt/libgit2/lib"
 export CPPFLAGS="-I/usr/local/opt/openssl@3/include -I/usr/local/opt/libgit2/include"
 
-# This R script will initialize a new environment and install the latest versions of key packages.
-# We prioritize binaries to speed up the process on this machine.
-Rscript -e "
-# Initialize a new, bare renv environment
-renv::init(bare = TRUE)
+# First, ensure renv is installed and the project is initialized.
+# We use --no-init-file to avoid errors if renv/activate.R is missing.
+Rscript --no-init-file -e "
+if (!requireNamespace('renv', quietly = TRUE)) {
+  install.packages('renv', repos = 'https://cloud.r-project.org')
+}
+if (!file.exists('renv.lock')) {
+  renv::init(bare = TRUE, restart = FALSE)
+}
+"
 
-# List of essential packages for the project
+# Now, run the installation within the renv-activated environment.
+# We do NOT use --no-init-file here, so that .Rprofile runs and activates the project library.
+Rscript -e "
+# List of essential packages
 packages_to_install <- c(
   'ricu',
   'argparser',
@@ -39,20 +48,17 @@ packages_to_install <- c(
   'openssl',
   'curl',
   'units',
-  'jsonlite'
+  'jsonlite',
+  'lubridate'
 )
 
-# Install the packages, preferring binaries
-# This will also install all their dependencies
+# Install packages into the project library
 renv::install(packages_to_install, type = 'binary', prompt = FALSE)
-
-# Take a snapshot of the new, working environment
 renv::snapshot()
 "
 
-echo "--- NEW ENVIRONMENT BUILT SUCCESSFULLY ---"
+echo "--- ENVIRONMENT READY ---"
 
-# Function to run R scripts
 run_r_script() {
   script_name=$1
   shift

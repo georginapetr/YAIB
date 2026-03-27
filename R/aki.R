@@ -4,6 +4,7 @@ library(rlang)
 library(data.table)
 library(vctrs)
 library(yaml)
+library(lubridate)
 
 source(".load_ricu.R")
 source("src/misc.R")
@@ -45,7 +46,7 @@ predictor_type <- "dynamic" # static / dynamic
 outcome_type   <- "dynamic" # static / dynamic
 
 
-patients <- stay_windows(src, interval = time_unit(freq))
+patients <- load_concepts("stay_id", src)
 patients <- as_win_tbl(patients, index_var = "start", dur_var = "end", interval = time_unit(freq))
 
 # Only keep patients in the base cohort (see base_cohort.R)
